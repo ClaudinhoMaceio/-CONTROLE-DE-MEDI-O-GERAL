@@ -3,20 +3,19 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Sistema de Medição de Obras</title>
+    <title>Sistema de Medição de Obras - Multi-Formato</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
     <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
     <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
     <script src="https://unpkg.com/lucide@latest"></script>
+    
+    <!-- Bibliotecas de Suporte -->
+    <script src="https://cdn.sheetjs.com/xlsx-0.20.1/package/dist/xlsx.full.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
+    
     <style>
-        @media print {
-            .no-print { display: none !important; }
-            body { background: white !important; }
-            .printable-content { border: none !important; box-shadow: none !important; width: 100% !important; max-width: 100% !important; margin: 0 !important; }
-            @page { size: portrait; margin: 1cm; }
-        }
-        input::placeholder { color: #cbd5e1; font-weight: 400; }
         .custom-loader {
             border: 4px solid #f3f3f3;
             border-top: 4px solid #4f46e5;
@@ -26,14 +25,24 @@
             animation: spin 1s linear infinite;
         }
         @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+        
+        /* Estilos específicos para o PDF gerado */
+        .pdf-page {
+            font-family: Arial, sans-serif;
+            color: #000;
+            background: white;
+        }
     </style>
 </head>
 <body class="bg-slate-50">
     <div id="root"></div>
 
     <script type="text/babel">
-        const { useState, useEffect } = React;
+        const { useState, useEffect, useRef } = React;
         
+        // Configuração do PDF.js Worker
+        pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+
         const Icon = ({ name, size = 20, className = "" }) => {
             useEffect(() => {
                 if (window.lucide) lucide.createIcons();
@@ -41,7 +50,7 @@
             return <i data-lucide={name} className={className} style={{ width: size, height: size }}></i>;
         };
 
-        const apiKey = ""; // A chave é injetada automaticamente pelo ambiente
+        const apiKey = ""; 
 
         const App = () => {
             const [filesQueue, setFilesQueue] = useState([]);
@@ -51,6 +60,7 @@
             const [error, setError] = useState(null);
             const [currentIdx, setCurrentIdx] = useState(0);
             const [showSettings, setShowSettings] = useState(false);
+            const reportRef = useRef(null);
 
             const [config, setConfig] = useState({
                 empresaNome: "Engenharia & Obras",
@@ -70,15 +80,57 @@
                 localStorage.setItem('med_data', JSON.stringify(data));
             }, [config, data]);
 
-            const handleFileSelection = (e) => {
-                const files = Array.from(e.target.files).map(file => ({
+            const handleFileSelection = async (e) => {
+                const files = Array.from(e.target.files);
+                const newFiles = files.map(file => ({
                     file,
-                    preview: URL.createObjectURL(file),
                     name: file.name,
-                    type: file.type
+                    type: file.type,
+                    preview: file.type.startsWith('image/') ? URL.createObjectURL(file) : null
                 }));
-                setFilesQueue(prev => [...prev, ...files]);
+                setFilesQueue(prev => [...prev, ...newFiles]);
                 setError(null);
+            };
+
+            const processExcel = async (file) => {
+                return new Promise((resolve, reject) => {
+                    const reader = new FileReader();
+                    reader.onload = (e) => {
+                        try {
+                            const data = new Uint8Array(e.target.result);
+                            const workbook = XLSX.read(data, { type: 'array' });
+                            const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
+                            const jsonData = XLSX.utils.sheet_to_json(firstSheet);
+                            const mapped = jsonData.map(row => ({
+                                os: row.OS || row.Ordem || row.os || '',
+                                logradouro: row.Logradouro || row.Rua || row.Endereco || '',
+                                servico: row.Servico || row.Descricao || '',
+                                diametro: row.Diametro || row.DN || '',
+                                material: row.Material || row.Mat || '',
+                                extensao: row.Extensao || row.Metragem || row.m || 0
+                            }));
+                            resolve(mapped);
+                        } catch (err) { reject(err); }
+                    };
+                    reader.readAsArrayBuffer(file);
+                });
+            };
+
+            const processPdfToImages = async (file) => {
+                const arrayBuffer = await file.arrayBuffer();
+                const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+                const images = [];
+                for (let i = 1; i <= pdf.numPages; i++) {
+                    const page = await pdf.getPage(i);
+                    const viewport = page.getViewport({ scale: 2.0 });
+                    const canvas = document.createElement('canvas');
+                    const context = canvas.getContext('2d');
+                    canvas.height = viewport.height;
+                    canvas.width = viewport.width;
+                    await page.render({ canvasContext: context, viewport: viewport }).promise;
+                    images.push(canvas.toDataURL('image/png').split(',')[1]);
+                }
+                return images;
             };
 
             const processFiles = async () => {
@@ -89,51 +141,49 @@
 
                 for (let i = 0; i < filesQueue.length; i++) {
                     setCurrentIdx(i);
-                    let attempts = 0;
-                    const maxAttempts = 3;
-
-                    while (attempts < maxAttempts) {
-                        try {
-                            const base64 = await new Promise((resolve, reject) => {
-                                const reader = new FileReader();
-                                reader.readAsDataURL(filesQueue[i].file);
-                                reader.onload = () => resolve(reader.result.split(',')[1]);
-                                reader.onerror = reject;
-                            });
-
-                            const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({
-                                    contents: [{
-                                        parts: [
-                                            { text: "Extraia os dados da planilha de medição nesta imagem. Retorne obrigatoriamente um JSON puro no formato: {\"items\": [{\"os\": \"...\", \"logradouro\": \"...\", \"servico\": \"...\", \"diametro\": \"...\", \"material\": \"...\", \"extensao\": \"...\"}]}. Não use markdown nem texto adicional." },
-                                            { inlineData: { mimeType: filesQueue[i].type || "image/png", data: base64 } }
-                                        ]
-                                    }],
-                                    generationConfig: {
-                                        responseMimeType: "application/json",
-                                        temperature: 0.1
-                                    }
-                                })
-                            });
-
-                            if (!response.ok) throw new Error(`Erro na API (${response.status})`);
-
-                            const result = await response.json();
-                            const content = result.candidates?.[0]?.content?.parts?.[0]?.text;
-                            const parsed = JSON.parse(content);
-                            
-                            if (parsed.items) newEntries = [...newEntries, ...parsed.items];
-                            break; // Sucesso, sai do loop de tentativas
-                        } catch (err) {
-                            attempts++;
-                            if (attempts === maxAttempts) {
-                                console.error(err);
-                                setError(`Erro ao ler ${filesQueue[i].name}. Tente novamente.`);
+                    const currentFile = filesQueue[i].file;
+                    try {
+                        if (currentFile.name.endsWith('.xlsx') || currentFile.name.endsWith('.xls') || currentFile.type.includes('spreadsheet')) {
+                            const excelData = await processExcel(currentFile);
+                            newEntries = [...newEntries, ...excelData];
+                        } else {
+                            let base64Images = [];
+                            if (currentFile.type === 'application/pdf') {
+                                base64Images = await processPdfToImages(currentFile);
+                            } else {
+                                const b64 = await new Promise((resolve) => {
+                                    const reader = new FileReader();
+                                    reader.readAsDataURL(currentFile);
+                                    reader.onload = () => resolve(reader.result.split(',')[1]);
+                                });
+                                base64Images = [b64];
                             }
-                            await new Promise(r => setTimeout(r, 1000 * attempts));
+
+                            for (const base64 of base64Images) {
+                                const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({
+                                        contents: [{
+                                            parts: [
+                                                { text: "Extraia os dados da planilha de medição nesta imagem. Retorne JSON puro: {\"items\": [{\"os\": \"...\", \"logradouro\": \"...\", \"servico\": \"...\", \"diametro\": \"...\", \"material\": \"...\", \"extensao\": \"...\"}]}" },
+                                                { inlineData: { mimeType: "image/png", data: base64 } }
+                                            ]
+                                        }],
+                                        generationConfig: { responseMimeType: "application/json", temperature: 0.1 }
+                                    })
+                                });
+
+                                if (response.ok) {
+                                    const result = await response.json();
+                                    const content = JSON.parse(result.candidates?.[0]?.content?.parts?.[0]?.text);
+                                    if (content.items) newEntries = [...newEntries, ...content.items];
+                                }
+                            }
                         }
+                    } catch (err) {
+                        console.error(err);
+                        setError(`Erro ao processar ${currentFile.name}.`);
                     }
                 }
 
@@ -143,72 +193,97 @@
                 setLoading(false);
             };
 
+            const downloadPDF = () => {
+                const element = reportRef.current;
+                const opt = {
+                    margin:       0.5,
+                    filename:     `Relatorio_Medicao_${new Date().getTime()}.pdf`,
+                    image:        { type: 'jpeg', quality: 0.98 },
+                    html2canvas:  { scale: 2, useCORS: true },
+                    jsPDF:        { unit: 'in', format: 'a4', orientation: 'portrait' }
+                };
+                html2pdf().set(opt).from(element).save();
+            };
+
+            const exportToExcel = () => {
+                const worksheet = XLSX.utils.json_to_sheet(data);
+                const workbook = XLSX.utils.book_new();
+                XLSX.utils.book_append_sheet(workbook, worksheet, "Medição");
+                XLSX.writeFile(workbook, `Medicao_${config.empresaNome.replace(/\s+/g, '_')}.xlsx`);
+            };
+
             return (
                 <div className="max-w-6xl mx-auto p-4 md:p-8">
-                    <header className="flex justify-between items-center mb-8 no-print">
+                    <header className="flex justify-between items-center mb-8">
                         <div className="flex items-center gap-3">
-                            <div className="w-10 h-10 bg-indigo-600 rounded-xl flex items-center justify-center text-white shadow-lg">
-                                <Icon name="ruler" />
-                            </div>
+                            {config.empresaLogo ? (
+                                <img src={config.empresaLogo} className="w-12 h-12 object-contain rounded-lg border bg-white shadow-sm" />
+                            ) : (
+                                <div className="w-10 h-10 bg-indigo-600 rounded-xl flex items-center justify-center text-white shadow-lg">
+                                    <Icon name="files" />
+                                </div>
+                            )}
                             <div>
-                                <h1 className="text-xl font-black text-slate-800 uppercase leading-none">{config.empresaNome}</h1>
-                                <p className="text-[10px] font-bold text-slate-400 uppercase mt-1">Medição Inteligente</p>
+                                <h1 className="text-xl font-black text-slate-800 uppercase leading-none tracking-tight">{config.empresaNome}</h1>
+                                <p className="text-[10px] font-bold text-slate-400 uppercase mt-1">Gerador de Relatórios Instantâneo</p>
                             </div>
                         </div>
                         <div className="flex gap-2">
-                            <button onClick={() => setShowSettings(!showSettings)} className="p-2 bg-white rounded-lg border shadow-sm">
+                            <button onClick={() => setShowSettings(!showSettings)} className="p-2 bg-white rounded-lg border shadow-sm hover:bg-slate-50">
                                 <Icon name="settings" className={showSettings ? "text-indigo-600" : "text-slate-400"} />
                             </button>
                             {data.length > 0 && (
-                                <button onClick={() => setStep(step === 'report' ? 'editing' : 'report')} className="bg-indigo-600 text-white px-4 py-2 rounded-lg font-bold text-sm shadow-md">
-                                    {step === 'report' ? 'Editar' : 'Relatório'}
+                                <button onClick={() => setStep(step === 'report' ? 'editing' : 'report')} className="bg-indigo-600 text-white px-4 py-2 rounded-lg font-bold text-sm shadow-md active:scale-95 transition-all">
+                                    {step === 'report' ? 'Voltar para Edição' : 'Gerar Relatório'}
                                 </button>
                             )}
                         </div>
                     </header>
 
                     {showSettings && (
-                        <div className="mb-6 bg-white p-6 rounded-2xl border shadow-sm no-print">
-                            <h3 className="text-sm font-black uppercase mb-4 text-slate-500">Configurações</h3>
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                                <input placeholder="Nome da Empresa" value={config.empresaNome} onChange={e => setConfig({...config, empresaNome: e.target.value})} className="p-3 bg-slate-50 rounded-xl border" />
-                                <input placeholder="Equipe" value={config.equipePadrao} onChange={e => setConfig({...config, equipePadrao: e.target.value})} className="p-3 bg-slate-50 rounded-xl border" />
+                        <div className="mb-6 bg-white p-6 rounded-2xl border shadow-sm">
+                            <h3 className="text-sm font-black uppercase text-slate-500 mb-4">Configurações Gerais</h3>
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                                <input placeholder="Nome da Empresa" value={config.empresaNome} onChange={e => setConfig({...config, empresaNome: e.target.value})} className="w-full p-3 bg-slate-50 rounded-xl border outline-none" />
+                                <input placeholder="Equipa" value={config.equipePadrao} onChange={e => setConfig({...config, equipePadrao: e.target.value})} className="w-full p-3 bg-slate-50 rounded-xl border outline-none" />
+                                <label className="flex items-center justify-center w-full p-3 bg-indigo-50 text-indigo-600 rounded-xl border border-indigo-100 font-bold text-xs cursor-pointer">
+                                    <Icon name="image" size={14} className="mr-2" /> Logótipo
+                                    <input type="file" className="hidden" accept="image/*" onChange={e => {
+                                        const reader = new FileReader();
+                                        reader.onload = () => setConfig({...config, empresaLogo: reader.result});
+                                        reader.readAsDataURL(e.target.files[0]);
+                                    }} />
+                                </label>
                             </div>
-                        </div>
-                    )}
-
-                    {error && (
-                        <div className="mb-6 bg-red-50 text-red-600 p-4 rounded-xl flex items-center gap-3 font-bold border border-red-100">
-                            <Icon name="alert-circle" /> {error}
                         </div>
                     )}
 
                     {step === 'upload' && (
                         <div className="bg-white border-2 border-dashed border-slate-200 rounded-3xl p-12 text-center">
-                            <div className="w-16 h-16 bg-indigo-50 text-indigo-600 rounded-full flex items-center justify-center mx-auto mb-4">
-                                <Icon name="upload-cloud" size={32} />
+                            <div className="flex justify-center gap-6 mb-8 text-slate-300">
+                                <Icon name="file-text" size={40} />
+                                <Icon name="image" size={40} />
+                                <Icon name="file-spreadsheet" size={40} />
                             </div>
-                            <h2 className="text-2xl font-bold text-slate-800 mb-8">Importar Planilhas de Campo</h2>
-                            
-                            <label className="inline-block bg-indigo-600 text-white px-10 py-4 rounded-2xl font-black cursor-pointer shadow-xl hover:bg-indigo-700 transition-all">
-                                SELECIONAR FOTOS
-                                <input type="file" multiple className="hidden" accept="image/*" onChange={handleFileSelection} />
+                            <h2 className="text-2xl font-bold text-slate-800 mb-4">Carregar Documentos</h2>
+                            <p className="text-slate-400 mb-10 font-medium">Lê Planilhas Excel, PDFs e Fotos de Medição</p>
+                            <label className="inline-block bg-indigo-600 text-white px-10 py-4 rounded-2xl font-black cursor-pointer shadow-xl hover:bg-indigo-700 active:scale-95 transition-all">
+                                SELECIONAR FICHEIROS
+                                <input type="file" multiple className="hidden" accept="image/*,.pdf,.xlsx,.xls" onChange={handleFileSelection} />
                             </label>
 
                             {filesQueue.length > 0 && (
                                 <div className="mt-10">
-                                    <div className="flex flex-wrap justify-center gap-2 mb-8">
+                                    <div className="flex flex-wrap justify-center gap-3 mb-8">
                                         {filesQueue.map((f, i) => (
-                                            <div key={i} className="w-16 h-16 rounded-lg border overflow-hidden relative group">
-                                                <img src={f.preview} className="w-full h-full object-cover" />
-                                                <button onClick={() => setFilesQueue(filesQueue.filter((_, idx) => idx !== i))} className="absolute inset-0 bg-red-500/80 text-white opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
-                                                    <Icon name="x" size={16} />
-                                                </button>
+                                            <div key={i} className="flex items-center gap-2 p-3 bg-slate-50 border rounded-xl relative">
+                                                <Icon name="file" size={20} className="text-indigo-400" />
+                                                <span className="text-xs font-bold text-slate-600 truncate max-w-[120px]">{f.name}</span>
                                             </div>
                                         ))}
                                     </div>
-                                    <button onClick={processFiles} className="bg-green-600 text-white px-8 py-4 rounded-2xl font-black shadow-lg flex items-center gap-2 mx-auto">
-                                        <Icon name="zap" /> PROCESSAR {filesQueue.length} FOTOS
+                                    <button onClick={processFiles} className="bg-green-600 text-white px-8 py-4 rounded-2xl font-black shadow-lg flex items-center gap-2 mx-auto active:scale-95 transition-all">
+                                        <Icon name="zap" /> PROCESSAR {filesQueue.length} FICHEIROS
                                     </button>
                                 </div>
                             )}
@@ -218,23 +293,20 @@
                     {step === 'processing' && (
                         <div className="bg-white rounded-3xl p-20 text-center border shadow-sm">
                             <div className="custom-loader mx-auto mb-6"></div>
-                            <h3 className="text-xl font-bold text-slate-800 tracking-tight">Lendo imagem {currentIdx + 1} de {filesQueue.length}</h3>
-                            <p className="text-slate-400 font-bold text-[10px] uppercase mt-4 tracking-widest">A inteligência artificial está extraindo os dados...</p>
+                            <h3 className="text-xl font-bold text-slate-800 uppercase">Processando Arquivos...</h3>
+                            <p className="text-slate-400 font-bold text-[10px] uppercase mt-4 tracking-widest">Extraindo dados automaticamente com IA</p>
                         </div>
                     )}
 
                     {step === 'editing' && (
-                        <div className="bg-white rounded-2xl shadow-sm border overflow-hidden">
+                        <div className="bg-white rounded-2xl shadow-sm border overflow-hidden animate-in fade-in slide-in-from-bottom-4 duration-500">
                             <div className="p-4 bg-slate-900 text-white flex justify-between items-center">
-                                <span className="font-bold text-xs uppercase tracking-widest">Conferência de Dados</span>
-                                <div className="flex gap-2">
-                                    <button onClick={() => setStep('upload')} className="bg-indigo-600 px-3 py-1 rounded text-[10px] font-black">+ ADICIONAR</button>
-                                    <button onClick={() => setData([{os:'', logradouro:'', servico:'', diametro:'', material:'', extensao:''}, ...data])} className="bg-white/20 px-3 py-1 rounded text-[10px] font-black">+ LINHA</button>
-                                </div>
+                                <span className="font-bold text-xs uppercase tracking-widest">Revisão de Dados</span>
+                                <button onClick={() => setData([{os:'', logradouro:'', servico:'', diametro:'', material:'', extensao:''}, ...data])} className="bg-white/20 px-3 py-1 rounded text-[10px] font-black hover:bg-white/30 transition-all">ADICIONAR LINHA</button>
                             </div>
                             <div className="overflow-x-auto">
                                 <table className="w-full text-left text-xs">
-                                    <thead className="bg-slate-50 text-slate-400 font-black uppercase">
+                                    <thead className="bg-slate-50 text-slate-400 font-black uppercase border-b">
                                         <tr>
                                             <th className="p-4">OS</th>
                                             <th className="p-4">Logradouro</th>
@@ -245,32 +317,16 @@
                                             <th className="p-4 w-10"></th>
                                         </tr>
                                     </thead>
-                                    <tbody className="divide-y">
+                                    <tbody className="divide-y divide-slate-100">
                                         {data.map((item, idx) => (
-                                            <tr key={idx} className="hover:bg-slate-50 transition-colors">
-                                                <td className="p-1"><input className="w-full p-3 bg-transparent font-mono" value={item.os} onChange={e => {
-                                                    const n = [...data]; n[idx].os = e.target.value; setData(n);
-                                                }} /></td>
-                                                <td className="p-1"><input className="w-full p-3 bg-transparent uppercase font-bold" value={item.logradouro} onChange={e => {
-                                                    const n = [...data]; n[idx].logradouro = e.target.value; setData(n);
-                                                }} /></td>
-                                                <td className="p-1"><input className="w-full p-3 bg-transparent" value={item.servico} onChange={e => {
-                                                    const n = [...data]; n[idx].servico = e.target.value; setData(n);
-                                                }} /></td>
-                                                <td className="p-1"><input className="w-full p-3 text-center bg-transparent" value={item.diametro} onChange={e => {
-                                                    const n = [...data]; n[idx].diametro = e.target.value; setData(n);
-                                                }} /></td>
-                                                <td className="p-1"><input className="w-full p-3 text-center bg-transparent uppercase" value={item.material} onChange={e => {
-                                                    const n = [...data]; n[idx].material = e.target.value; setData(n);
-                                                }} /></td>
-                                                <td className="p-1"><input className="w-full p-3 text-center font-black text-indigo-600 bg-transparent" value={item.extensao} onChange={e => {
-                                                    const n = [...data]; n[idx].extensao = e.target.value; setData(n);
-                                                }} /></td>
-                                                <td className="p-4 text-center">
-                                                    <button onClick={() => setData(data.filter((_, i) => i !== idx))} className="text-slate-300 hover:text-red-500">
-                                                        <Icon name="trash-2" size={14} />
-                                                    </button>
-                                                </td>
+                                            <tr key={idx} className="hover:bg-slate-50/50">
+                                                <td className="p-1"><input className="w-full p-3 bg-transparent font-mono" value={item.os} onChange={e => { const n = [...data]; n[idx].os = e.target.value; setData(n); }} /></td>
+                                                <td className="p-1"><input className="w-full p-3 bg-transparent uppercase font-bold" value={item.logradouro} onChange={e => { const n = [...data]; n[idx].logradouro = e.target.value; setData(n); }} /></td>
+                                                <td className="p-1"><input className="w-full p-3 bg-transparent" value={item.servico} onChange={e => { const n = [...data]; n[idx].servico = e.target.value; setData(n); }} /></td>
+                                                <td className="p-1"><input className="w-full p-3 text-center bg-transparent" value={item.diametro} onChange={e => { const n = [...data]; n[idx].diametro = e.target.value; setData(n); }} /></td>
+                                                <td className="p-1"><input className="w-full p-3 text-center bg-transparent uppercase" value={item.material} onChange={e => { const n = [...data]; n[idx].material = e.target.value; setData(n); }} /></td>
+                                                <td className="p-1"><input className="w-full p-3 text-center font-black text-indigo-600 bg-transparent" value={item.extensao} onChange={e => { const n = [...data]; n[idx].extensao = e.target.value; setData(n); }} /></td>
+                                                <td className="p-4 text-center"><button onClick={() => setData(data.filter((_, i) => i !== idx))} className="text-slate-300 hover:text-red-500"><Icon name="trash-2" size={14} /></button></td>
                                             </tr>
                                         ))}
                                     </tbody>
@@ -280,65 +336,83 @@
                     )}
 
                     {step === 'report' && (
-                        <div className="bg-white p-10 shadow-2xl rounded printable-content mx-auto border max-w-5xl">
-                            <div className="flex justify-between items-end border-b-2 border-slate-900 pb-4 mb-6">
-                                <div>
-                                    <h1 className="text-2xl font-black uppercase text-slate-900">{config.empresaNome}</h1>
-                                    <p className="text-[10px] font-black text-indigo-600 uppercase tracking-widest">Relatório de Medição de Obras</p>
-                                </div>
-                                <div className="text-right text-[10px] font-bold text-slate-500 uppercase">
-                                    <p>Equipe: {config.equipePadrao}</p>
-                                    <p>Data: {new Date().toLocaleDateString('pt-BR')}</p>
-                                </div>
+                        <div className="space-y-6">
+                            <div className="flex justify-center gap-4 mb-4">
+                                <button onClick={downloadPDF} className="bg-slate-900 text-white px-8 py-4 rounded-xl font-black flex items-center gap-3 shadow-xl hover:bg-slate-800 transition-all active:scale-95">
+                                    <Icon name="download" size={20} /> BAIXAR PDF INSTANTÂNEO
+                                </button>
+                                <button onClick={exportToExcel} className="bg-green-700 text-white px-8 py-4 rounded-xl font-black flex items-center gap-3 shadow-xl hover:bg-green-800 transition-all active:scale-95">
+                                    <Icon name="file-spreadsheet" size={20} /> BAIXAR EXCEL
+                                </button>
                             </div>
 
-                            <table className="w-full text-[10px] border-collapse border border-slate-900">
-                                <thead>
-                                    <tr className="bg-slate-100 font-bold border-b border-slate-900">
-                                        <th className="p-2 border-r border-slate-900 text-center w-8">#</th>
-                                        <th className="p-2 border-r border-slate-900">OS / LOGRADOURO</th>
-                                        <th className="p-2 border-r border-slate-900">SERVIÇO</th>
-                                        <th className="p-2 border-r border-slate-900 text-center w-12">Ø</th>
-                                        <th className="p-2 border-r border-slate-900 text-center w-12">MAT</th>
-                                        <th className="p-2 text-center w-20">EXT (M)</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    {data.map((item, i) => (
-                                        <tr key={i} className="border-b border-slate-300">
-                                            <td className="p-2 border-r border-slate-900 text-center font-bold">{i+1}</td>
-                                            <td className="p-2 border-r border-slate-900 uppercase">
-                                                <div className="font-mono text-[8px] text-slate-400">OS: {item.os || '-'}</div>
-                                                <div className="font-bold">{item.logradouro}</div>
-                                            </td>
-                                            <td className="p-2 border-r border-slate-900 uppercase">{item.servico}</td>
-                                            <td className="p-2 border-r border-slate-900 text-center">{item.diametro}</td>
-                                            <td className="p-2 border-r border-slate-900 text-center uppercase">{item.material}</td>
-                                            <td className="p-2 text-center font-black">
-                                                {parseFloat(item.extensao?.toString().replace(',','.') || 0).toFixed(2)}
+                            <div ref={reportRef} className="bg-white p-12 rounded-sm shadow-md mx-auto border border-slate-200 max-w-5xl pdf-page">
+                                <div className="flex justify-between items-end border-b-4 border-slate-900 pb-4 mb-8">
+                                    <div className="flex items-center gap-6">
+                                        {config.empresaLogo && <img src={config.empresaLogo} className="h-24 object-contain" />}
+                                        <div>
+                                            <h1 className="text-3xl font-black uppercase text-slate-900 leading-tight">{config.empresaNome}</h1>
+                                            <p className="text-xs font-black text-indigo-600 uppercase tracking-[0.2em] mt-1">Relatório Oficial de Medição de Obras</p>
+                                        </div>
+                                    </div>
+                                    <div className="text-right text-[11px] font-bold text-slate-500 uppercase leading-relaxed">
+                                        <p>Emissão: {new Date().toLocaleDateString('pt-BR')}</p>
+                                        <p>Frente de Obra: {config.equipePadrao}</p>
+                                    </div>
+                                </div>
+
+                                <table className="w-full text-[11px] border-collapse border-2 border-slate-900">
+                                    <thead className="bg-slate-100 font-bold border-b-2 border-slate-900">
+                                        <tr>
+                                            <th className="p-3 border-r border-slate-900 text-center w-10">#</th>
+                                            <th className="p-3 border-r border-slate-900">LOCALIZAÇÃO / IDENTIFICAÇÃO</th>
+                                            <th className="p-3 border-r border-slate-900">DESCRIÇÃO DO SERVIÇO</th>
+                                            <th className="p-3 border-r border-slate-900 text-center w-16">Ø (mm)</th>
+                                            <th className="p-3 border-r border-slate-900 text-center w-16">MAT.</th>
+                                            <th className="p-3 text-center w-32">QUANT. (M)</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-400">
+                                        {data.map((item, i) => (
+                                            <tr key={i} className="border-b border-slate-300">
+                                                <td className="p-3 border-r border-slate-900 text-center font-bold bg-slate-50">{i+1}</td>
+                                                <td className="p-3 border-r border-slate-900 uppercase font-bold">
+                                                    <span className="text-[9px] text-slate-400 block font-normal mb-1">CÓDIGO OS: {item.os || '---'}</span>
+                                                    {item.logradouro}
+                                                </td>
+                                                <td className="p-3 border-r border-slate-900 uppercase">{item.servico}</td>
+                                                <td className="p-3 border-r border-slate-900 text-center">{item.diametro}</td>
+                                                <td className="p-3 border-r border-slate-900 text-center uppercase">{item.material}</td>
+                                                <td className="p-3 text-center font-black text-sm">
+                                                    {parseFloat(item.extensao?.toString().replace(',','.') || 0).toFixed(2)}
+                                                </td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                    <tfoot className="bg-slate-900 text-white font-black">
+                                        <tr>
+                                            <td colSpan="5" className="p-4 text-right text-xs uppercase tracking-widest">Total Geral Acumulado:</td>
+                                            <td className="p-4 text-center text-sm border-l border-white/20">
+                                                {data.reduce((acc, curr) => acc + (parseFloat(curr.extensao?.toString().replace(',','.') || 0)), 0).toFixed(2)} m
                                             </td>
                                         </tr>
-                                    ))}
-                                </tbody>
-                                <tfoot className="bg-slate-900 text-white font-black">
-                                    <tr>
-                                        <td colSpan="5" className="p-3 text-right text-xs uppercase tracking-widest">Total Geral:</td>
-                                        <td className="p-3 text-center text-xs">
-                                            {data.reduce((acc, curr) => acc + (parseFloat(curr.extensao?.toString().replace(',','.') || 0)), 0).toFixed(2)} m
-                                        </td>
-                                    </tr>
-                                </tfoot>
-                            </table>
+                                    </tfoot>
+                                </table>
 
-                            <div className="mt-16 flex justify-around">
-                                <div className="text-center w-64 pt-2 border-t border-slate-900 text-[10px] font-bold uppercase">Responsável Campo</div>
-                                <div className="text-center w-64 pt-2 border-t border-slate-900 text-[10px] font-bold uppercase">Fiscalização</div>
-                            </div>
-
-                            <div className="mt-10 no-print flex justify-center">
-                                <button onClick={() => window.print()} className="bg-slate-900 text-white px-8 py-3 rounded-xl font-bold flex items-center gap-2 shadow-lg">
-                                    <Icon name="printer" size={16} /> IMPRIMIR PDF
-                                </button>
+                                <div className="mt-32 grid grid-cols-2 gap-24">
+                                    <div className="flex flex-col items-center">
+                                        <div className="w-full border-t-2 border-slate-900 pt-3 text-center">
+                                            <p className="text-[10px] font-black uppercase text-slate-900">Assinatura Responsável</p>
+                                            <p className="text-[9px] text-slate-400 font-bold uppercase mt-1">{config.equipePadrao}</p>
+                                        </div>
+                                    </div>
+                                    <div className="flex flex-col items-center">
+                                        <div className="w-full border-t-2 border-slate-900 pt-3 text-center">
+                                            <p className="text-[10px] font-black uppercase text-slate-900">Assinatura Fiscalização</p>
+                                            <p className="text-[9px] text-slate-400 font-bold uppercase mt-1">Órgão Regulador / Cliente</p>
+                                        </div>
+                                    </div>
+                                </div>
                             </div>
                         </div>
                     )}
