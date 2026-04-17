@@ -3,246 +3,414 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Sistema de Medição de Obras - Versão Local</title>
+    <title>Sistema de Medição de Obras</title>
+    <!-- Tailwind CSS para o visual -->
     <script src="https://cdn.tailwindcss.com"></script>
+    <!-- React e Babel para rodar o código no navegador -->
     <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
     <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
     <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <!-- Lucide Icons -->
     <script src="https://unpkg.com/lucide@latest"></script>
     <style>
         @media print {
             .no-print { display: none !important; }
-            .printable-content { width: 100% !important; margin: 0 !important; }
+            body { background: white !important; }
+            .printable-content { border: none !important; box-shadow: none !important; width: 100% !important; max-width: 100% !important; margin: 0 !important; }
+            @page { size: portrait; margin: 1cm; }
         }
+        input::placeholder { color: #cbd5e1; font-weight: 400; }
+        .animate-pulse-slow { animation: pulse 3s cubic-bezier(0.4, 0, 0.6, 1) infinite; }
     </style>
 </head>
-<body class="bg-slate-50">
+<body class="bg-slate-100">
     <div id="root"></div>
 
     <script type="text/babel">
         const { useState, useEffect } = React;
-
+        
+        // Ícones simples via Lucide (adaptado para rodar via CDN)
         const Icon = ({ name, size = 20, className = "" }) => {
-            useEffect(() => { if (window.lucide) lucide.createIcons(); }, [name]);
+            useEffect(() => {
+                if (window.lucide) lucide.createIcons();
+            }, [name]);
             return <i data-lucide={name} className={className} style={{ width: size, height: size }}></i>;
         };
 
+        // NOTA: A apiKey é injetada automaticamente pelo ambiente de execução.
+        const apiKey = ""; 
+
         const App = () => {
-            const [step, setStep] = useState('upload');
+            const [filesQueue, setFilesQueue] = useState([]);
             const [loading, setLoading] = useState(false);
             const [data, setData] = useState([]);
+            const [step, setStep] = useState('upload'); 
             const [error, setError] = useState(null);
+            const [currentProcessingIndex, setCurrentProcessingIndex] = useState(0);
+            const [showSettings, setShowSettings] = useState(false);
+
             const [config, setConfig] = useState({
-                empresa: "Minha Empresa",
-                apiKey: "", // O usuário deve colar a chave aqui
-                isLocalFile: window.location.protocol === 'file:'
+                empresaNome: "Empresa de Engenharia",
+                empresaLogo: "", 
+                equipePadrao: "Equipe de Campo"
             });
 
-            // Carregar dados salvos no navegador
+            // Persistência local segura
             useEffect(() => {
-                const saved = localStorage.getItem('medicao_app_data');
-                if (saved) {
-                    const parsed = JSON.parse(saved);
-                    setConfig(prev => ({...prev, ...parsed.config}));
-                    setData(parsed.data || []);
-                }
+                try {
+                    const savedConfig = localStorage.getItem('medicao_config');
+                    if (savedConfig) setConfig(JSON.parse(savedConfig));
+                    const savedData = localStorage.getItem('medicao_last_data');
+                    if (savedData) setData(JSON.parse(savedData));
+                } catch (e) { console.error("Erro ao carregar cache local", e); }
             }, []);
 
-            // Salvar sempre que mudar
             useEffect(() => {
-                localStorage.setItem('medicao_app_data', JSON.stringify({config, data}));
-            }, [config, data]);
+                localStorage.setItem('medicao_config', JSON.stringify(config));
+            }, [config]);
 
-            const processFiles = async (e) => {
+            useEffect(() => {
+                localStorage.setItem('medicao_last_data', JSON.stringify(data));
+            }, [data]);
+
+            const handleFileSelection = (e) => {
                 const files = Array.from(e.target.files);
-                if (!config.apiKey) {
-                    setError("Você precisa inserir sua API KEY nas configurações para o sistema funcionar.");
-                    return;
+                if (files.length > 0) {
+                    const newFiles = files.map(file => ({
+                        file,
+                        preview: URL.createObjectURL(file),
+                        name: file.name,
+                        type: file.type
+                    }));
+                    setFilesQueue(prev => [...prev, ...newFiles]);
+                    setError(null);
                 }
+            };
 
+            const fileToBase64 = (file) => {
+                return new Promise((resolve, reject) => {
+                    const reader = new FileReader();
+                    reader.readAsDataURL(file);
+                    reader.onload = () => resolve(reader.result.split(',')[1]);
+                    reader.onerror = (error) => reject(error);
+                });
+            };
+
+            const processAllFiles = async () => {
+                if (filesQueue.length === 0) return;
                 setLoading(true);
+                setStep('processing');
                 setError(null);
+                let allExtractedData = [];
 
-                for (const file of files) {
+                const systemPrompt = `Você é um especialista em documentos de engenharia civil e saneamento. 
+                Sua tarefa é extrair dados de planilhas de medição. 
+                Extraia os dados para este formato JSON rigoroso: {"items": [{"os": "string", "logradouro": "string", "servico": "string", "diametro": "string", "material": "string", "extensao": "string"}]}. 
+                Retorne APENAS o JSON, sem explicações.`;
+
+                for (let i = 0; i < filesQueue.length; i++) {
+                    setCurrentProcessingIndex(i);
                     try {
-                        const base64 = await new Promise((res) => {
-                            const r = new FileReader();
-                            r.onload = () => res(r.result.split(',')[1]);
-                            r.readAsDataURL(file);
-                        });
+                        const base64Data = await fileToBase64(filesQueue[i].file);
+                        const mimeType = filesQueue[i].type.includes('pdf') ? 'application/pdf' : 'image/png';
 
-                        const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${config.apiKey}`, {
+                        const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify({
-                                contents: [{ parts: [{ text: "Extraia os dados da planilha de obras para JSON: {items: [{os, logradouro, servico, diametro, material, extensao}]}" }, { inlineData: { mimeType: file.type, data: base64 } }] }],
+                                contents: [{ parts: [{ text: "Transcreva fielmente os dados desta planilha de medição de obras." }, { inlineData: { mimeType, data: base64Data } }] }],
+                                systemInstruction: { parts: [{ text: systemPrompt }] },
                                 generationConfig: { responseMimeType: "application/json" }
                             })
                         });
 
+                        if (!response.ok) {
+                            const errData = await response.json();
+                            throw new Error(errData.error?.message || "Erro na API");
+                        }
+
                         const result = await response.json();
-                        const extracted = JSON.parse(result.candidates[0].content.parts[0].text);
-                        setData(prev => [...(extracted.items || []), ...prev]);
-                        setStep('editing');
+                        let jsonText = result.candidates?.[0]?.content?.parts?.[0]?.text;
+                        
+                        // Limpeza de Markdown se necessário
+                        if (jsonText.includes('```')) {
+                            jsonText = jsonText.split('```json')[1] || jsonText.split('```')[1];
+                            jsonText = jsonText.split('```')[0];
+                        }
+                        
+                        const parsed = JSON.parse(jsonText.trim());
+                        
+                        if (parsed.items && Array.isArray(parsed.items)) {
+                            allExtractedData = [...allExtractedData, ...parsed.items];
+                        }
                     } catch (err) {
-                        setError("Erro ao processar arquivo. Verifique sua chave e conexão.");
+                        console.error("Erro no arquivo:", filesQueue[i].name, err);
+                        setError(`Falha ao processar "${filesQueue[i].name}": ${err.message}`);
                     }
+                }
+
+                if (allExtractedData.length > 0) {
+                    setData(prev => [...allExtractedData, ...prev]);
+                    setStep('editing');
+                } else {
+                    setStep('upload');
+                    if (!error) setError("Nenhum dado pôde ser extraído. Verifique se a imagem está nítida.");
                 }
                 setLoading(false);
             };
 
+            const updateField = (index, field, value) => {
+                const newData = [...data];
+                newData[index][field] = value;
+                setData(newData);
+            };
+
             return (
-                <div className="max-w-5xl mx-auto p-6">
-                    {config.isLocalFile && (
-                        <div className="mb-4 p-3 bg-amber-100 border border-amber-300 rounded-lg text-amber-800 text-xs flex items-center gap-2 no-print">
-                            <Icon name="alert-triangle" size={14}/>
-                            <span><strong>Atenção:</strong> Você está abrindo o arquivo localmente. Se as fotos não carregarem, use um servidor local (como Live Server).</span>
-                        </div>
-                    )}
-
-                    <header className="flex justify-between items-center mb-8 no-print">
-                        <h1 className="text-2xl font-black text-slate-800 uppercase">{config.empresa}</h1>
-                        <div className="flex gap-2">
-                            <button onClick={() => setStep('config')} className="p-2 bg-white border rounded-lg shadow-sm hover:bg-slate-50">
-                                <Icon name="settings" className="text-slate-600" />
-                            </button>
-                            {data.length > 0 && (
-                                <button onClick={() => setStep(step === 'report' ? 'editing' : 'report')} className="bg-indigo-600 text-white px-4 py-2 rounded-lg font-bold shadow-md">
-                                    {step === 'report' ? 'Voltar para Edição' : 'Gerar Relatório'}
+                <div className="min-h-screen p-4 md:p-8 bg-slate-50">
+                    <div className="max-w-7xl mx-auto">
+                        
+                        <header className="mb-8 flex justify-between items-center no-print">
+                            <div className="flex items-center gap-4">
+                                {config.empresaLogo ? (
+                                    <img src={config.empresaLogo} className="h-12 w-12 object-contain bg-white p-1 rounded-lg shadow" />
+                                ) : (
+                                    <div className="h-12 w-12 bg-indigo-600 rounded-lg flex items-center justify-center text-white font-black text-xl shadow-lg">
+                                        {config.empresaNome[0]}
+                                    </div>
+                                )}
+                                <div>
+                                    <h1 className="text-xl font-black text-slate-900 uppercase tracking-tight">{config.empresaNome}</h1>
+                                    <div className="flex items-center gap-2">
+                                        <span className="w-2 h-2 bg-green-500 rounded-full animate-pulse"></span>
+                                        <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Sistema de Medição Online</p>
+                                    </div>
+                                </div>
+                            </div>
+                            <div className="flex gap-2">
+                                <button onClick={() => setShowSettings(!showSettings)} className="p-2.5 bg-white rounded-xl border border-slate-200 shadow-sm hover:bg-slate-50 transition-colors">
+                                    <Icon name="settings" className={showSettings ? "text-indigo-600" : "text-slate-500"} />
                                 </button>
-                            )}
-                        </div>
-                    </header>
-
-                    {error && (
-                        <div className="mb-6 p-4 bg-red-50 border border-red-200 rounded-xl text-red-700 text-sm font-bold flex items-center gap-2">
-                            <Icon name="x-circle" /> {error}
-                        </div>
-                    )}
-
-                    {step === 'config' && (
-                        <div className="bg-white p-6 rounded-xl border shadow-sm space-y-4 no-print">
-                            <h2 className="font-bold border-b pb-2">Configurações Necessárias</h2>
-                            <div>
-                                <label className="text-xs font-bold text-slate-500 uppercase">Nome da Empresa</label>
-                                <input type="text" value={config.empresa} onChange={e => setConfig({...config, empresa: e.target.value})} className="w-full p-2 border rounded mt-1" />
+                                {step === 'editing' && (
+                                    <button onClick={() => setStep('report')} className="bg-indigo-600 hover:bg-indigo-700 text-white px-5 py-2.5 rounded-xl font-bold text-sm shadow-md transition-all active:scale-95 flex items-center gap-2">
+                                        <Icon name="file-text" size={16}/> Gerar Relatório
+                                    </button>
+                                )}
+                                {step === 'report' && (
+                                    <button onClick={() => setStep('editing')} className="bg-slate-800 hover:bg-slate-900 text-white px-5 py-2.5 rounded-xl font-bold text-sm shadow-md transition-all flex items-center gap-2">
+                                        <Icon name="arrow-left" size={16}/> Editar Dados
+                                    </button>
+                                )}
                             </div>
-                            <div>
-                                <label className="text-xs font-bold text-red-500 uppercase">API Key do Google AI (Obrigatório)</label>
-                                <input type="password" value={config.apiKey} onChange={e => setConfig({...config, apiKey: e.target.value})} className="w-full p-2 border border-red-200 rounded mt-1 font-mono text-sm" placeholder="Cole sua chave aqui..." />
-                                <a href="https://aistudio.google.com/" target="_blank" className="text-[10px] text-indigo-600 underline">Obter chave gratuita aqui</a>
+                        </header>
+
+                        {showSettings && (
+                            <div className="mb-8 bg-white p-6 rounded-2xl shadow-xl border border-indigo-50 grid grid-cols-1 md:grid-cols-2 gap-6 no-print animate-in fade-in slide-in-from-top-4 duration-300">
+                                <div className="space-y-4">
+                                    <h3 className="text-xs font-black uppercase text-indigo-900 flex items-center gap-2">
+                                        <Icon name="building" size={14}/> Configurações da Empresa
+                                    </h3>
+                                    <input type="text" value={config.empresaNome} onChange={e => setConfig({...config, empresaNome: e.target.value})} className="w-full p-3 bg-slate-50 rounded-xl border border-slate-200 font-bold focus:ring-2 focus:ring-indigo-500 outline-none transition-all" placeholder="Nome da Empresa" />
+                                    <label className="block p-4 bg-indigo-50 border border-indigo-100 rounded-xl text-center cursor-pointer text-xs font-bold text-indigo-700 hover:bg-indigo-100 transition-colors">
+                                        <Icon name="image" size={16} className="inline mr-2"/> Carregar Logotipo
+                                        <input type="file" className="hidden" accept="image/*" onChange={e => {
+                                            const file = e.target.files[0];
+                                            const reader = new FileReader();
+                                            reader.onloadend = () => setConfig({...config, empresaLogo: reader.result});
+                                            reader.readAsDataURL(file);
+                                        }} />
+                                    </label>
+                                </div>
+                                <div className="space-y-4">
+                                    <h3 className="text-xs font-black uppercase text-indigo-900 flex items-center gap-2">
+                                        <Icon name="users" size={14}/> Equipe Padrão
+                                    </h3>
+                                    <input type="text" value={config.equipePadrao} onChange={e => setConfig({...config, equipePadrao: e.target.value})} className="w-full p-3 bg-slate-50 rounded-xl border border-slate-200 font-bold focus:ring-2 focus:ring-indigo-500 outline-none transition-all" placeholder="Nome do Encarregado / Equipe" />
+                                    <div className="p-4 bg-slate-50 rounded-xl border border-dashed border-slate-200 text-[10px] text-slate-500">
+                                        Os dados são salvos automaticamente no seu navegador.
+                                    </div>
+                                </div>
                             </div>
-                            <button onClick={() => setStep('upload')} className="w-full bg-slate-800 text-white p-3 rounded-lg font-bold">Salvar e Voltar</button>
-                        </div>
-                    )}
+                        )}
 
-                    {step === 'upload' && !loading && (
-                        <div className="py-20 text-center bg-white border-2 border-dashed rounded-3xl">
-                            <div className="mb-4 text-indigo-500 flex justify-center"><Icon name="camera" size={48}/></div>
-                            <h2 className="text-xl font-bold mb-6">Importar Fotos da Medição</h2>
-                            <label className="bg-indigo-600 text-white px-8 py-4 rounded-xl font-black cursor-pointer shadow-lg hover:bg-indigo-700 inline-block">
-                                Selecionar Imagens
-                                <input type="file" multiple accept="image/*" className="hidden" onChange={processFiles} />
-                            </label>
-                        </div>
-                    )}
+                        {error && (
+                            <div className="mb-6 p-4 bg-red-50 border border-red-200 rounded-xl text-red-700 flex items-center gap-3 animate-pulse">
+                                <Icon name="alert-circle" />
+                                <p className="text-sm font-bold">{error}</p>
+                            </div>
+                        )}
 
-                    {loading && (
-                        <div className="text-center py-20">
-                            <div className="animate-spin inline-block mb-4"><Icon name="loader-2" size={40}/></div>
-                            <p className="font-bold text-slate-500">A Inteligência Artificial está lendo as fotos...</p>
-                        </div>
-                    )}
+                        {step === 'upload' && (
+                            <div className="bg-white p-12 md:p-24 rounded-3xl shadow-sm border-2 border-dashed border-slate-200 text-center transition-all hover:border-indigo-300">
+                                <div className="inline-block p-8 bg-indigo-50 rounded-full mb-6 text-indigo-600">
+                                    <Icon name="upload-cloud" size={56} />
+                                </div>
+                                <h2 className="text-3xl font-black mb-3 text-slate-800 tracking-tight">Importar Medição</h2>
+                                <p className="text-slate-400 text-base mb-10 max-w-md mx-auto">Tire fotos das planilhas de campo ou anexe arquivos PDF para processamento automático.</p>
+                                
+                                <label className="bg-indigo-600 text-white px-12 py-5 rounded-2xl font-black cursor-pointer shadow-xl hover:bg-indigo-700 transition-all active:scale-95 inline-flex items-center gap-3 text-lg">
+                                    <Icon name="plus-circle" /> Selecionar Arquivos
+                                    <input type="file" className="hidden" multiple accept="image/*,application/pdf" onChange={handleFileSelection} />
+                                </label>
 
-                    {step === 'editing' && (
-                        <div className="bg-white rounded-xl shadow overflow-hidden border">
-                            <table className="w-full text-sm">
-                                <thead className="bg-slate-50 border-b">
-                                    <tr>
-                                        <th className="p-3 text-left">OS</th>
-                                        <th className="p-3 text-left">Logradouro</th>
-                                        <th className="p-3 text-left">Serviço</th>
-                                        <th className="p-3 text-center">Ø</th>
-                                        <th className="p-3 text-center">Ext(m)</th>
-                                        <th className="p-3"></th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    {data.map((item, idx) => (
-                                        <tr key={idx} className="border-b">
-                                            <td className="p-2"><input className="w-full p-1 border rounded" value={item.os} onChange={e => {
-                                                const d = [...data]; d[idx].os = e.target.value; setData(d);
-                                            }} /></td>
-                                            <td className="p-2"><input className="w-full p-1 border rounded" value={item.logradouro} onChange={e => {
-                                                const d = [...data]; d[idx].logradouro = e.target.value; setData(d);
-                                            }} /></td>
-                                            <td className="p-2"><input className="w-full p-1 border rounded" value={item.servico} onChange={e => {
-                                                const d = [...data]; d[idx].servico = e.target.value; setData(d);
-                                            }} /></td>
-                                            <td className="p-2 w-20 text-center"><input className="w-full p-1 border rounded text-center" value={item.diametro} onChange={e => {
-                                                const d = [...data]; d[idx].diametro = e.target.value; setData(d);
-                                            }} /></td>
-                                            <td className="p-2 w-24 text-center"><input className="w-full p-1 border rounded text-center font-bold" value={item.extensao} onChange={e => {
-                                                const d = [...data]; d[idx].extensao = e.target.value; setData(d);
-                                            }} /></td>
-                                            <td className="p-2 text-center">
-                                                <button onClick={() => setData(data.filter((_, i) => i !== idx))} className="text-red-400 hover:text-red-600"><Icon name="trash-2" size={16}/></button>
+                                {filesQueue.length > 0 && (
+                                    <div className="mt-12 animate-in fade-in zoom-in duration-500">
+                                        <div className="flex flex-wrap justify-center gap-4 mb-10">
+                                            {filesQueue.map((f, i) => (
+                                                <div key={i} className="w-24 h-24 bg-slate-100 rounded-2xl border-2 border-white shadow-md relative group overflow-hidden">
+                                                    {f.type.includes('pdf') ? (
+                                                        <div className="w-full h-full flex items-center justify-center bg-red-50 text-red-500 font-bold text-[10px]">PDF</div>
+                                                    ) : (
+                                                        <img src={f.preview} className="w-full h-full object-cover" />
+                                                    )}
+                                                    <button onClick={() => setFilesQueue(filesQueue.filter((_, idx) => idx !== i))} className="absolute inset-0 bg-red-600/80 text-white opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                                                        <Icon name="trash-2" size={20} />
+                                                    </button>
+                                                </div>
+                                            ))}
+                                        </div>
+                                        <button onClick={processAllFiles} className="w-full max-w-xl bg-green-600 hover:bg-green-700 text-white p-5 rounded-2xl font-black uppercase tracking-widest shadow-lg flex items-center justify-center gap-4 text-xl">
+                                            <Icon name="play" fill="white" /> Começar Leitura Digital
+                                        </button>
+                                    </div>
+                                )}
+                            </div>
+                        )}
+
+                        {step === 'processing' && (
+                            <div className="text-center py-32 bg-white rounded-3xl border shadow-xl flex flex-col items-center">
+                                <div className="relative mb-8">
+                                    <div className="absolute inset-0 bg-indigo-200 rounded-full animate-ping opacity-25"></div>
+                                    <div className="relative animate-spin text-indigo-600"><Icon name="loader-2" size={80} /></div>
+                                </div>
+                                <h2 className="text-2xl font-black text-slate-800">Lendo Documento {currentProcessingIndex + 1} de {filesQueue.length}</h2>
+                                <p className="text-slate-400 font-bold uppercase text-[10px] mt-4 tracking-widest">A Inteligência Artificial está transcrevendo os dados...</p>
+                            </div>
+                        )}
+
+                        {step === 'editing' && (
+                            <div className="bg-white rounded-2xl shadow-2xl overflow-hidden border border-slate-200 animate-in fade-in duration-700">
+                                <div className="p-5 bg-slate-900 text-white flex justify-between items-center">
+                                    <div>
+                                        <h2 className="font-black text-sm uppercase flex items-center gap-2">
+                                            <Icon name="check-circle" size={16} className="text-green-400"/> Conferência de Dados
+                                        </h2>
+                                        <p className="text-[10px] text-slate-400 font-bold uppercase">Verifique e corrija os valores extraídos</p>
+                                    </div>
+                                    <button onClick={() => setData([{os:'', logradouro:'', servico:'', diametro:'', material:'', extensao:''}, ...data])} className="bg-white/10 hover:bg-white/20 text-white px-4 py-2 rounded-lg text-xs font-black transition-colors flex items-center gap-2">
+                                        <Icon name="plus" size={14} /> ADICIONAR LINHA
+                                    </button>
+                                </div>
+                                <div className="overflow-x-auto">
+                                    <table className="w-full text-left text-sm border-collapse">
+                                        <thead className="bg-slate-50 font-black uppercase text-slate-500 border-b">
+                                            <tr>
+                                                <th className="p-4 w-20">OS</th>
+                                                <th className="p-4">Logradouro</th>
+                                                <th className="p-4">Serviço Realizado</th>
+                                                <th className="p-4 bg-indigo-50/50 text-center w-24">Ø (mm)</th>
+                                                <th className="p-4 bg-indigo-50/50 text-center w-24">Mat.</th>
+                                                <th className="p-4 text-center w-28">Ext (m)</th>
+                                                <th className="p-4 w-12"></th>
+                                            </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-100">
+                                            {data.map((item, idx) => (
+                                                <tr key={idx} className="hover:bg-slate-50 transition-colors">
+                                                    <td className="p-1"><input className="w-full p-3 bg-transparent font-mono text-xs focus:bg-white" value={item.os} onChange={e => updateField(idx, 'os', e.target.value)} /></td>
+                                                    <td className="p-1"><input className="w-full p-3 bg-transparent uppercase text-xs focus:bg-white" value={item.logradouro} onChange={e => updateField(idx, 'logradouro', e.target.value)} /></td>
+                                                    <td className="p-1"><input className="w-full p-3 bg-transparent text-xs focus:bg-white" value={item.servico} onChange={e => updateField(idx, 'servico', e.target.value)} /></td>
+                                                    <td className="p-1 bg-indigo-50/30"><input className="w-full p-3 text-center font-black text-indigo-900 bg-transparent focus:bg-white" value={item.diametro} onChange={e => updateField(idx, 'diametro', e.target.value)} /></td>
+                                                    <td className="p-1 bg-indigo-50/30"><input className="w-full p-3 text-center uppercase text-indigo-900 bg-transparent focus:bg-white" value={item.material} onChange={e => updateField(idx, 'material', e.target.value)} /></td>
+                                                    <td className="p-1"><input className="w-full p-3 text-center font-black text-indigo-600 bg-transparent focus:bg-white" value={item.extensao} onChange={e => updateField(idx, 'extensao', e.target.value)} /></td>
+                                                    <td className="p-3 text-center"><button onClick={() => setData(data.filter((_, i) => i !== idx))} className="text-slate-300 hover:text-red-500 transition-colors"><Icon name="trash-2" size={18} /></button></td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                                {data.length === 0 && (
+                                    <div className="p-20 text-center text-slate-300 font-bold uppercase tracking-widest">Nenhum dado na tabela</div>
+                                )}
+                            </div>
+                        )}
+
+                        {step === 'report' && (
+                            <div className="bg-white p-12 shadow-2xl rounded-sm border border-slate-300 printable-content mx-auto max-w-5xl animate-in zoom-in-95 duration-500">
+                                <div className="border-b-4 border-slate-900 pb-6 mb-8 flex justify-between items-end">
+                                    <div className="flex items-center gap-6">
+                                        {config.empresaLogo && <img src={config.empresaLogo} className="h-20 object-contain" />}
+                                        <div>
+                                            <h1 className="text-3xl font-black uppercase leading-tight tracking-tighter text-slate-900">{config.empresaNome}</h1>
+                                            <p className="text-xs font-black text-indigo-600 tracking-[0.3em] uppercase">Relatório Consolidado de Medição</p>
+                                        </div>
+                                    </div>
+                                    <div className="text-right text-[11px] font-black uppercase text-slate-500 leading-relaxed">
+                                        <p className="flex items-center justify-end gap-2"><Icon name="calendar" size={12}/> Emitido em: {new Date().toLocaleDateString('pt-BR')}</p>
+                                        <p className="flex items-center justify-end gap-2"><Icon name="users" size={12}/> Equipe: {config.equipePadrao}</p>
+                                    </div>
+                                </div>
+                                
+                                <table className="w-full text-[11px] border-collapse border-2 border-slate-900">
+                                    <thead>
+                                        <tr className="bg-slate-100 font-bold uppercase border-b-2 border-slate-900 text-slate-700">
+                                            <th className="p-3 border border-slate-900 text-center w-12">ITEM</th>
+                                            <th className="p-3 border border-slate-900">OS / SERVIÇO</th>
+                                            <th className="p-3 border border-slate-900">LOCALIZAÇÃO (RUA/AV)</th>
+                                            <th className="p-3 border border-slate-900 text-center w-20">Ø (MM)</th>
+                                            <th className="p-3 border border-slate-900 text-center w-20">MAT.</th>
+                                            <th className="p-3 border border-slate-900 text-center w-24">EXT (M)</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {data.map((item, i) => (
+                                            <tr key={i} className="border border-slate-900 hover:bg-slate-50 transition-colors">
+                                                <td className="p-3 border border-slate-900 text-center font-bold">{i+1}</td>
+                                                <td className="p-3 border border-slate-900 uppercase font-black">
+                                                    <span className="text-[9px] block text-slate-400 font-mono mb-1">OS: {item.os || 'N/A'}</span>
+                                                    {item.servico}
+                                                </td>
+                                                <td className="p-3 border border-slate-900 uppercase leading-snug">{item.logradouro}</td>
+                                                <td className="p-3 border border-slate-900 text-center font-black">{item.diametro}</td>
+                                                <td className="p-3 border border-slate-900 text-center uppercase font-bold">{item.material}</td>
+                                                <td className="p-3 border border-slate-900 text-center font-black text-slate-900 bg-slate-50/50">
+                                                    {parseFloat(item.extensao?.toString().replace(',','.') || 0).toFixed(2)}
+                                                </td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                    <tfoot className="font-black bg-slate-900 text-white uppercase border-t-2 border-slate-900">
+                                        <tr>
+                                            <td colSpan="5" className="p-4 text-right tracking-widest text-xs">Total Geral Acumulado:</td>
+                                            <td className="p-4 text-center text-sm border-l border-white/20">
+                                                {data.reduce((acc, curr) => acc + (parseFloat(curr.extensao?.toString().replace(',','.') || 0)), 0).toFixed(2)} m
                                             </td>
                                         </tr>
-                                    ))}
-                                </tbody>
-                            </table>
-                            <button onClick={() => setData([...data, {os:'', logradouro:'', servico:'', diametro:'', extensao:''}])} className="w-full p-3 text-slate-400 hover:text-indigo-600 text-xs font-bold border-t"> + ADICIONAR LINHA MANUALMENTE</button>
-                        </div>
-                    )}
+                                    </tfoot>
+                                </table>
 
-                    {step === 'report' && (
-                        <div className="bg-white p-10 border shadow-sm printable-content">
-                            <div className="flex justify-between border-b-2 border-black pb-4 mb-6">
-                                <h1 className="text-2xl font-black uppercase">{config.empresa}</h1>
-                                <p className="text-xs text-right font-bold">RELATÓRIO DE MEDIÇÃO<br/>{new Date().toLocaleDateString()}</p>
+                                <div className="mt-24 flex justify-between gap-16 no-print-flex">
+                                    <div className="flex-1 text-center">
+                                        <div className="border-t-2 border-slate-900 pt-3">
+                                            <p className="text-[10px] font-black uppercase">Responsável pela Medição</p>
+                                            <p className="text-[9px] text-slate-500 font-bold">{config.equipePadrao}</p>
+                                        </div>
+                                    </div>
+                                    <div className="flex-1 text-center">
+                                        <div className="border-t-2 border-slate-900 pt-3">
+                                            <p className="text-[10px] font-black uppercase">Visto Fiscalização / Engenharia</p>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <div className="mt-12 no-print flex justify-center gap-4">
+                                    <button onClick={() => window.print()} className="bg-slate-900 hover:bg-black text-white px-10 py-4 rounded-2xl font-black flex items-center gap-3 shadow-2xl transition-all active:scale-95">
+                                        <Icon name="printer" /> IMPRIMIR EM PDF
+                                    </button>
+                                </div>
                             </div>
-                            <table className="w-full text-[12px] border-collapse">
-                                <thead>
-                                    <tr className="border-b-2 border-black bg-slate-50">
-                                        <th className="p-2 text-left border">OS</th>
-                                        <th className="p-2 text-left border">LOGRADOURO</th>
-                                        <th className="p-2 text-left border">SERVIÇO</th>
-                                        <th className="p-2 text-center border">Ø</th>
-                                        <th className="p-2 text-center border">EXT (M)</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    {data.map((item, i) => (
-                                        <tr key={i} className="border">
-                                            <td className="p-2 border font-mono">{item.os}</td>
-                                            <td className="p-2 border uppercase">{item.logradouro}</td>
-                                            <td className="p-2 border">{item.servico}</td>
-                                            <td className="p-2 border text-center">{item.diametro}</td>
-                                            <td className="p-2 border text-center font-bold">{item.extensao}</td>
-                                        </tr>
-                                    ))}
-                                </tbody>
-                                <tfoot>
-                                    <tr className="font-black bg-slate-100">
-                                        <td colSpan="4" className="p-2 text-right border uppercase">Total Geral Acumulado:</td>
-                                        <td className="p-2 text-center border">
-                                            {data.reduce((acc, curr) => acc + (parseFloat(curr.extensao.toString().replace(',','.')) || 0), 0).toFixed(2)} m
-                                        </td>
-                                    </tr>
-                                </tfoot>
-                            </table>
-                            <div className="mt-20 flex justify-between gap-10 no-print-flex">
-                                <div className="flex-1 border-t border-black pt-2 text-center text-[10px] font-bold uppercase">Encarregado / Equipe</div>
-                                <div className="flex-1 border-t border-black pt-2 text-center text-[10px] font-bold uppercase">Fiscalização</div>
-                            </div>
-                            <div className="mt-10 text-center no-print">
-                                <button onClick={() => window.print()} className="bg-black text-white px-8 py-3 rounded-full font-bold flex items-center gap-2 mx-auto shadow-xl">
-                                    <Icon name="printer"/> Imprimir em PDF
-                                </button>
-                            </div>
-                        </div>
-                    )}
+                        )}
+
+                    </div>
                 </div>
             );
         };
